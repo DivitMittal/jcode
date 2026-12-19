@@ -910,12 +910,62 @@ impl MultiProvider {
         if provider.supports_provider_routing_features() {
             return None;
         }
+        if ProviderRegistry::new(self)
+            .active_compatible_profile_id()
+            .as_deref()
+            == Some(GROK_BUILD_PROFILE_ID)
+        {
+            return self.grok_build_owns_model(model).then_some(provider);
+        }
         let (_, api_method, _) = provider.direct_openai_compatible_route_parts()?;
         self.fresh_routes_memo_entry()
             .routes
             .iter()
             .any(|route| route.available && route.model == model && route.api_method == api_method)
             .then_some(provider)
+    }
+
+    fn grok_build_owns_model(&self, model: &str) -> bool {
+        let model = model.trim();
+        if model.is_empty() {
+            return false;
+        }
+        let Some(grok) = ProviderRegistry::new(self).compatible_profile(GROK_BUILD_PROFILE_ID)
+        else {
+            return false;
+        };
+        if grok
+            .available_models_for_switching()
+            .iter()
+            .any(|candidate| candidate == model)
+        {
+            return true;
+        }
+        let prefixed = format!("{GROK_BUILD_PROFILE_ID}:{model}");
+        self.fresh_routes_memo_entry().routes.iter().any(|route| {
+            route.available
+                && route.api_method == "grok-build-acp"
+                && (route.model == prefixed || route.model == model)
+        })
+    }
+
+    fn set_model_on_grok_build(&self, target_model: &str) -> Result<()> {
+        let target_model = target_model.trim();
+        if target_model.is_empty() {
+            anyhow::bail!("Grok Build model cannot be empty");
+        }
+        let registry = ProviderRegistry::new(self);
+        let provider = registry
+            .compatible_profile(GROK_BUILD_PROFILE_ID)
+            .or_else(|| {
+                external::instantiate_expected_external_provider(external::GROK_BUILD_RUNTIME)
+            })
+            .ok_or_else(|| anyhow!("Grok Build is not authenticated"))?;
+        provider.set_model(target_model)?;
+        registry.install_compatible_profile(GROK_BUILD_PROFILE_ID, provider);
+        registry.set_active_compatible_profile(GROK_BUILD_PROFILE_ID);
+        self.set_active_provider(ActiveProvider::OpenRouter);
+        Ok(())
     }
 
     /// Parse a `<name>:<model>` spec whose prefix is a user-defined named
@@ -1546,6 +1596,7 @@ impl MultiProvider {
                 jcode_provider_core::oauth_account_label(method).is_some()
             })
             || Self::openai_compatible_model_prefix(model).is_some()
+            || model.starts_with("grok-build:")
         {
             return self.set_model(model);
         }
@@ -1671,6 +1722,13 @@ impl MultiProvider {
             ActiveProvider::Cursor => "cursor",
             ActiveProvider::Bedrock => "bedrock",
             ActiveProvider::OpenRouter => {
+                if ProviderRegistry::new(self)
+                    .active_compatible_profile_id()
+                    .as_deref()
+                    == Some(GROK_BUILD_PROFILE_ID)
+                {
+                    return format!("{GROK_BUILD_PROFILE_ID}:{current_model}");
+                }
                 if let Some(openrouter) = self.active_openrouter_execution_provider()
                     && let Some((_provider, api_method, _detail)) =
                         openrouter.direct_openai_compatible_route_parts()
@@ -2081,22 +2139,7 @@ impl Provider for MultiProvider {
         }
 
         if let Some(target_model) = requested_model.strip_prefix("grok-build:") {
-            let target_model = target_model.trim();
-            if target_model.is_empty() {
-                anyhow::bail!("Grok Build model cannot be empty");
-            }
-            let registry = ProviderRegistry::new(self);
-            let provider = registry
-                .compatible_profile(GROK_BUILD_PROFILE_ID)
-                .or_else(|| {
-                    external::instantiate_expected_external_provider(external::GROK_BUILD_RUNTIME)
-                })
-                .ok_or_else(|| anyhow!("Grok Build is not authenticated"))?;
-            provider.set_model(target_model)?;
-            registry.install_compatible_profile(GROK_BUILD_PROFILE_ID, provider);
-            registry.set_active_compatible_profile(GROK_BUILD_PROFILE_ID);
-            self.set_active_provider(ActiveProvider::OpenRouter);
-            return Ok(());
+            return self.set_model_on_grok_build(target_model);
         }
 
         // `jcode:<model>` is the explicit spec for the Jcode subscription
@@ -2202,7 +2245,16 @@ impl Provider for MultiProvider {
         if let Some(target_provider) = target_provider
             && let Some(target) = provider_from_model_key(target_provider)
         {
-            self.set_model_on_provider(target, model)
+            if target == ActiveProvider::Cursor
+                && self.cursor_provider().is_none()
+                && self.grok_build_owns_model(model)
+            {
+                self.set_model_on_grok_build(model)
+            } else {
+                self.set_model_on_provider(target, model)
+            }
+        } else if self.grok_build_owns_model(model) {
+            self.set_model_on_grok_build(model)
         } else if let Some(profile) = self.openai_compatible_profile_owning_model(model) {
             // Bare ids from an OpenAI-compatible catalog (`celeris-1`,
             // `mimo-v2.5`, ...) match none of the built-in model-name
@@ -2888,6 +2940,10 @@ impl Provider for MultiProvider {
         };
 
         mark("openrouter", &mut laps);
+        let mut openai_compatible_profiles = HashMap::new();
+        if let Some(grok) = ProviderRegistry::new(self).compatible_profile(GROK_BUILD_PROFILE_ID) {
+            openai_compatible_profiles.insert(GROK_BUILD_PROFILE_ID.to_string(), grok.fork());
+        }
         let provider = Self {
             anthropic: RwLock::new(anthropic),
             openai: RwLock::new(openai),
@@ -2897,7 +2953,7 @@ impl Provider for MultiProvider {
             cursor: RwLock::new(cursor_provider),
             bedrock: RwLock::new(bedrock_provider),
             openrouter: RwLock::new(openrouter),
-            openai_compatible_profiles: RwLock::new(HashMap::new()),
+            openai_compatible_profiles: RwLock::new(openai_compatible_profiles),
             active_openai_compatible_profile: RwLock::new(None),
             session_id: RwLock::new(self.bound_session_id()),
             active: RwLock::new(active),

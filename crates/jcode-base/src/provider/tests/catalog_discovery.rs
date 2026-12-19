@@ -175,3 +175,68 @@ fn profile_catalog_cache_needs_refresh_for_missing_cache() {
         );
     });
 }
+
+#[test]
+fn grok_build_initializes_on_startup_survives_fork_and_routes_bare_models() {
+    with_clean_provider_test_env(|| {
+        let grok_dir = tempfile::tempdir().expect("grok tempdir");
+        let auth_json = format!(
+            r#"{{"{}::{}":{{"key":"test-oidc-token","auth_mode":"oidc","expires_at":"2999-01-01T00:00:00Z"}}}}"#,
+            crate::auth::grok_build::OAUTH_ISSUER,
+            crate::auth::grok_build::OAUTH_CLIENT_ID,
+        );
+        std::fs::write(grok_dir.path().join("auth.json"), auth_json).expect("write grok auth");
+        crate::env::set_var("GROK_HOME", grok_dir.path());
+
+        let provider = MultiProvider::new_fast();
+        let routes = provider.model_routes();
+        assert!(
+            routes
+                .iter()
+                .any(|route| route.model == "grok-build:grok-4.7"
+                    && route.api_method == "grok-build-acp"),
+            "startup must expose grok-build routes when cached Grok CLI OIDC auth exists"
+        );
+
+        // Bare grok-4.7 must route to Grok Build when Cursor is unauthenticated,
+        // rather than failing with "Cursor credentials not available".
+        provider.set_model("grok-4.7").expect("select bare grok-4.7");
+        assert_eq!(provider.model(), "grok-4.7");
+        assert_eq!(
+            ProviderRegistry::new(&provider)
+                .active_compatible_profile_id()
+                .as_deref(),
+            Some(GROK_BUILD_PROFILE_ID)
+        );
+        assert_eq!(
+            provider.fork_model_switch_request(provider.active_provider(), &provider.model()),
+            "grok-build:grok-4.7"
+        );
+
+        // Switching to a bare Grok Build model while already on Grok Build stays on Grok Build.
+        provider
+            .set_model("grok-4.7-build-fast")
+            .expect("switch to bare grok-4.7-build-fast");
+        assert_eq!(provider.model(), "grok-4.7-build-fast");
+        assert_eq!(
+            ProviderRegistry::new(&provider)
+                .active_compatible_profile_id()
+                .as_deref(),
+            Some(GROK_BUILD_PROFILE_ID)
+        );
+
+        // Forking must preserve both the installed grok-build profile (for /model)
+        // and the active grok-build selection instead of falling back to OpenRouter.
+        let forked = provider.fork();
+        assert_eq!(forked.model(), "grok-4.7-build-fast");
+        assert_eq!(forked.display_name(), "grok-build");
+        assert!(
+            forked
+                .model_routes()
+                .iter()
+                .any(|route| route.model == "grok-build:grok-4.7"
+                    && route.api_method == "grok-build-acp"),
+            "forked MultiProvider must keep grok-build routes available"
+        );
+    });
+}

@@ -19,6 +19,8 @@ fn with_clean_provider_test_env<T>(f: impl FnOnce() -> T) -> T {
         jcode_env::var_os(crate::subscription_catalog::JCODE_SUBSCRIPTION_ACTIVE_ENV);
     let mut profile_env_keys = vec![
         "JCODE_ANTIGRAVITY_CLI",
+        "GROK_HOME",
+        "GROK_DEPLOYMENT_KEY",
         "OPENROUTER_API_KEY",
         "DEEPSEEK_API_KEY",
         "KIMI_API_KEY",
@@ -64,6 +66,7 @@ fn with_clean_provider_test_env<T>(f: impl FnOnce() -> T) -> T {
         crate::env::remove_var(key);
     }
     crate::env::set_var("JCODE_ANTIGRAVITY_CLI", temp.path().join("missing-agy"));
+    crate::env::set_var("GROK_HOME", temp.path().join("missing-grok"));
     crate::subscription_catalog::clear_runtime_env();
     crate::auth::claude::set_active_account_override(None);
     crate::auth::codex::set_active_account_override(None);
@@ -842,6 +845,21 @@ impl StubExternalRuntime {
     fn openai() -> Self {
         Self::new("openai", "OpenAI", "https", ALL_OPENAI_MODELS)
     }
+
+    fn grok_build() -> Self {
+        Self::new(
+            "grok-build",
+            "Grok Build",
+            "grok-build-acp",
+            &[
+                "grok-4.7",
+                "grok-4.7-build-fast",
+                "grok-4.6",
+                "grok-4.5",
+                "grok-code-fast-1",
+            ],
+        )
+    }
 }
 
 #[async_trait::async_trait]
@@ -961,6 +979,10 @@ fn test_openai_runtime() -> Arc<StubExternalRuntime> {
     Arc::new(StubExternalRuntime::openai())
 }
 
+fn test_grok_build_runtime() -> Arc<dyn Provider> {
+    Arc::new(StubExternalRuntime::grok_build())
+}
+
 /// Register the shared external-runtime stubs for every downstream provider
 /// slot base can hot-initialize. Called by `with_clean_provider_test_env` so
 /// hot-init/startup tests find a runtime the way the real binary does.
@@ -974,6 +996,7 @@ fn register_test_external_runtimes() {
     external::register_external_provider(external::CURSOR_RUNTIME, test_cursor_runtime);
     external::register_external_provider(external::ANTIGRAVITY_RUNTIME, test_antigravity_runtime);
     external::register_external_provider(external::COPILOT_RUNTIME, test_copilot_runtime);
+    external::register_external_provider(external::GROK_BUILD_RUNTIME, test_grok_build_runtime);
     // OpenRouter tests exercise the real runtime (profile-scoped catalogs,
     // transport identities), so register the real factory like the binary's
     // composition root does. The dev-dependency cycle is test-only.

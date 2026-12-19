@@ -110,6 +110,7 @@ impl MultiProvider {
             .is_available();
         let has_bedrock_creds = bedrock::BedrockProvider::has_credentials();
         let has_openrouter_creds = openrouter::has_credentials();
+        let has_grok_build_creds = auth::grok_build::has_cached_login();
         let creds_ms = creds_start.elapsed().as_millis();
         let runtimes_start = std::time::Instant::now();
 
@@ -296,6 +297,14 @@ impl MultiProvider {
             }
         }
 
+        let mut openai_compatible_profiles = HashMap::new();
+        if has_grok_build_creds
+            && let Some(grok) =
+                external::instantiate_expected_external_provider(external::GROK_BUILD_RUNTIME)
+        {
+            openai_compatible_profiles.insert(GROK_BUILD_PROFILE_ID.to_string(), grok);
+        }
+
         let result = Self {
             anthropic: RwLock::new(anthropic),
             openai: RwLock::new(openai),
@@ -305,7 +314,7 @@ impl MultiProvider {
             cursor: RwLock::new(cursor_provider),
             bedrock: RwLock::new(bedrock_provider),
             openrouter: RwLock::new(openrouter),
-            openai_compatible_profiles: RwLock::new(HashMap::new()),
+            openai_compatible_profiles: RwLock::new(openai_compatible_profiles),
             active_openai_compatible_profile: RwLock::new(None),
             session_id: RwLock::new(None),
             active: RwLock::new(active),
@@ -414,7 +423,8 @@ impl MultiProvider {
             || model.split_once(':').is_some_and(|(method, _)| {
                 jcode_provider_core::oauth_account_label(method).is_some()
             })
-            || Self::openai_compatible_model_prefix(model).is_some();
+            || Self::openai_compatible_model_prefix(model).is_some()
+            || model.starts_with("grok-build:");
         // Never resolve the active provider name as a config hint: an unused
         // [providers.openai] must not shadow a native bare-model selection.
         if !explicit
