@@ -72,14 +72,22 @@ pub(crate) fn reload_exec_target(is_selfdev_session: bool) -> Option<(PathBuf, &
 
     let current_mtime = current_canonical.as_deref().and_then(binary_mtime);
     let candidate_mtime = binary_mtime(candidate_canonical.as_path());
+    let current_semver = current_running_semver(current_canonical.as_deref());
+    let candidate_ver = candidate_semver(
+        candidate.0.as_path(),
+        candidate_canonical.as_path(),
+        candidate.1,
+    );
 
-    match guarded_reload_target(
+    match guarded_reload_target_with_versions(
         candidate.clone(),
         candidate_canonical.as_path(),
         current_exe.as_deref(),
         current_canonical.as_deref(),
         current_mtime,
         candidate_mtime,
+        current_semver,
+        candidate_ver,
     ) {
         ReloadTargetDecision::UseCandidate(target) => Some(target),
         ReloadTargetDecision::DowngradeBlockedUseCurrent(target) => {

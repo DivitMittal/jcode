@@ -107,6 +107,93 @@ fn binary_mtime(path: &Path) -> Option<std::time::SystemTime> {
     std::fs::metadata(path).ok().and_then(|m| m.modified().ok())
 }
 
+/// Returns true when `mtime` is an epoch-normalized timestamp from a
+/// reproducible package store (e.g. Nix sets `/nix/store` files to
+/// `1970-01-01 00:00:01 UTC`; Guix and some archives use `0`). Such mtimes
+/// carry no build-age signal and must not be ordered against real wall-clock
+/// timestamps.
+pub(super) fn is_epoch_normalized_mtime(mtime: std::time::SystemTime) -> bool {
+    mtime
+        .duration_since(std::time::SystemTime::UNIX_EPOCH)
+        .is_ok_and(|since_epoch| since_epoch <= std::time::Duration::from_secs(1))
+}
+
+pub(super) fn parse_semver_tuple(raw: &str) -> Option<(u64, u64, u64)> {
+    let trimmed = raw.trim().trim_start_matches('v');
+    let core = trimmed
+        .split([' ', '(', ')', '-', '+'])
+        .next()
+        .unwrap_or(trimmed);
+    let mut parts = core.split('.');
+    let major = parts.next()?.parse().ok()?;
+    let minor = parts.next()?.parse().ok()?;
+    let patch = parts.next()?.parse().ok()?;
+    if parts.next().is_some() {
+        return None;
+    }
+    Some((major, minor, patch))
+}
+
+/// Extract a release semver from a jcode binary path:
+/// - `.../builds/versions/<semver>/jcode`
+/// - `/nix/store/<hash>-jcode-<semver>/bin/jcode`
+pub(super) fn binary_semver_from_path(path: &Path) -> Option<(u64, u64, u64)> {
+    let components: Vec<&str> = path
+        .components()
+        .filter_map(|c| c.as_os_str().to_str())
+        .collect();
+    for window in components.windows(2) {
+        if window[0] == "versions"
+            && let Some(semver) = parse_semver_tuple(window[1])
+        {
+            return Some(semver);
+        }
+    }
+    for component in components.iter().rev() {
+        if let Some((_, rest)) = component.split_once("-jcode-")
+            && let Some(semver) = rest.split('-').find_map(parse_semver_tuple)
+        {
+            return Some(semver);
+        }
+        if let Some(rest) = component.strip_prefix("jcode-")
+            && let Some(semver) = rest.split('-').find_map(parse_semver_tuple)
+        {
+            return Some(semver);
+        }
+    }
+    None
+}
+
+pub(super) fn candidate_semver(
+    candidate_path: &Path,
+    candidate_canonical: &Path,
+    label: &str,
+) -> Option<(u64, u64, u64)> {
+    binary_semver_from_path(candidate_canonical)
+        .or_else(|| binary_semver_from_path(candidate_path))
+        .or_else(|| {
+            std::fs::read_link(candidate_path)
+                .ok()
+                .and_then(|target| binary_semver_from_path(&target))
+        })
+        .or_else(|| match label {
+            "shared-server" => build::read_shared_server_version()
+                .ok()
+                .flatten()
+                .and_then(|v| parse_semver_tuple(&v)),
+            "stable" => build::read_stable_version()
+                .ok()
+                .flatten()
+                .and_then(|v| parse_semver_tuple(&v)),
+            _ => None,
+        })
+}
+
+pub(super) fn current_running_semver(current_canonical: Option<&Path>) -> Option<(u64, u64, u64)> {
+    parse_semver_tuple(jcode_build_meta::update_semver())
+        .or_else(|| current_canonical.and_then(binary_semver_from_path))
+}
+
 /// Pick the newest reload candidate across BOTH self-dev flavors.
 ///
 /// The session's own flavor (`is_selfdev_session`) is evaluated first so it wins
@@ -121,23 +208,26 @@ fn newest_reload_candidate(is_selfdev_session: bool) -> Option<(PathBuf, &'stati
         server_update_candidate(is_selfdev_session),
         server_update_candidate(!is_selfdev_session),
     ];
-    let with_mtimes = ordered.into_iter().flatten().map(|candidate| {
+    let with_meta = ordered.into_iter().flatten().map(|candidate| {
         // Compare payloads, not release wrapper scripts (whose mtimes carry no
         // version information). Dedup also happens on the payload so a wrapper
         // and its payload never count as two distinct candidates.
         let canonical = build::resolve_binary_payload(&candidate.0);
         let mtime = binary_mtime(canonical.as_path());
-        (candidate, canonical, mtime)
+        let semver = candidate_semver(candidate.0.as_path(), canonical.as_path(), candidate.1);
+        (candidate, canonical, mtime, semver)
     });
-    pick_newest_candidate(with_mtimes)
+    pick_newest_candidate_with_versions(with_meta)
 }
 
 /// Pure, order-sensitive "newest candidate" selection used by
 /// [`newest_reload_candidate`]. Candidates are provided in *preference order*
 /// (the session's own flavor first). A later candidate only displaces an earlier
-/// one when it is provably, strictly newer by mtime, so equal/unknown mtimes
+/// one when it is provably, strictly newer by mtime (or by semver when either
+/// binary carries an epoch-normalized store mtime), so equal/unknown mtimes
 /// never demote the higher-preference flavor (protecting a self-dev pin on a
 /// tie). Canonical-path duplicates are collapsed to the first occurrence.
+#[cfg(test)]
 fn pick_newest_candidate(
     candidates: impl IntoIterator<
         Item = (
@@ -147,23 +237,54 @@ fn pick_newest_candidate(
         ),
     >,
 ) -> Option<(PathBuf, &'static str)> {
-    let mut best: Option<((PathBuf, &'static str), Option<std::time::SystemTime>)> = None;
+    pick_newest_candidate_with_versions(candidates.into_iter().map(
+        |(candidate, canonical, mtime)| {
+            let semver = binary_semver_from_path(&canonical);
+            (candidate, canonical, mtime, semver)
+        },
+    ))
+}
+
+fn pick_newest_candidate_with_versions(
+    candidates: impl IntoIterator<
+        Item = (
+            (PathBuf, &'static str),
+            PathBuf,
+            Option<std::time::SystemTime>,
+            Option<(u64, u64, u64)>,
+        ),
+    >,
+) -> Option<(PathBuf, &'static str)> {
+    let mut best: Option<(
+        (PathBuf, &'static str),
+        Option<std::time::SystemTime>,
+        Option<(u64, u64, u64)>,
+    )> = None;
     let mut seen: HashSet<PathBuf> = HashSet::new();
-    for (candidate, canonical, mtime) in candidates {
+    for (candidate, canonical, mtime, semver) in candidates {
         if !seen.insert(canonical) {
             continue;
         }
         let replace = match (&best, mtime) {
             (None, _) => true,
-            (Some((_, Some(best_mtime))), Some(new_mtime)) => new_mtime > *best_mtime,
-            (Some((_, None)), Some(_)) => true,
+            (Some((_, Some(best_mtime), best_semver)), Some(new_mtime)) => {
+                if is_epoch_normalized_mtime(*best_mtime) || is_epoch_normalized_mtime(new_mtime) {
+                    match (*best_semver, semver) {
+                        (Some(b), Some(n)) => n > b,
+                        _ => false,
+                    }
+                } else {
+                    new_mtime > *best_mtime
+                }
+            }
+            (Some((_, None, _)), Some(_)) => true,
             (Some(_), None) => false,
         };
         if replace {
-            best = Some((candidate, mtime));
+            best = Some((candidate, mtime, semver));
         }
     }
-    best.map(|(candidate, _)| candidate)
+    best.map(|(candidate, _, _)| candidate)
 }
 
 #[derive(Debug)]
@@ -176,6 +297,7 @@ enum ReloadTargetDecision {
 /// Pure no-downgrade decision used by [`reload_exec_target`]. A candidate is
 /// accepted unless it is strictly older than (or not provably as new as) the
 /// running executable, in which case we prefer re-execing the current binary.
+#[cfg(test)]
 fn guarded_reload_target(
     candidate: (PathBuf, &'static str),
     candidate_canonical: &Path,
@@ -184,12 +306,47 @@ fn guarded_reload_target(
     current_mtime: Option<std::time::SystemTime>,
     candidate_mtime: Option<std::time::SystemTime>,
 ) -> ReloadTargetDecision {
+    guarded_reload_target_with_versions(
+        candidate,
+        candidate_canonical,
+        current_exe,
+        current_canonical,
+        current_mtime,
+        candidate_mtime,
+        current_canonical.and_then(binary_semver_from_path),
+        binary_semver_from_path(candidate_canonical),
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn guarded_reload_target_with_versions(
+    candidate: (PathBuf, &'static str),
+    candidate_canonical: &Path,
+    current_exe: Option<&Path>,
+    current_canonical: Option<&Path>,
+    current_mtime: Option<std::time::SystemTime>,
+    candidate_mtime: Option<std::time::SystemTime>,
+    current_semver: Option<(u64, u64, u64)>,
+    candidate_semver: Option<(u64, u64, u64)>,
+) -> ReloadTargetDecision {
     // Reloading into the same binary is always fine; no version question.
     if current_canonical == Some(candidate_canonical) {
         return ReloadTargetDecision::UseCandidate(candidate);
     }
 
     let candidate_is_strictly_older = match (current_mtime, candidate_mtime) {
+        (Some(current), Some(cand))
+            if is_epoch_normalized_mtime(current) || is_epoch_normalized_mtime(cand) =>
+        {
+            match (current_semver, candidate_semver) {
+                (Some(cur_v), Some(cand_v)) => cand_v < cur_v,
+                // Both binaries live in an epoch-normalized store (e.g. Nix -> Nix dev builds)
+                // without parseable semvers: treat equal normalized mtimes as non-downgrade,
+                // matching the normal equal-mtime rule.
+                _ if is_epoch_normalized_mtime(current) && is_epoch_normalized_mtime(cand) => false,
+                _ => true,
+            }
+        }
         (Some(current), Some(cand)) => cand < current,
         // Unknown mtimes: be conservative and treat as a potential downgrade so
         // we never silently swap to an unverifiable binary on a forced reload.
@@ -461,10 +618,34 @@ mod swarm_identity_tests {
 /// We now only report an update when we can read both mtimes and the candidate
 /// is strictly newer than the running binary. Any uncertainty suppresses the
 /// auto-reload signal so it can never wedge the client into a loop.
+#[cfg(test)]
 fn newer_binary_available(
     current_mtime: Option<std::time::SystemTime>,
     current_canonical: Option<&Path>,
     candidates: impl IntoIterator<Item = (PathBuf, Option<std::time::SystemTime>)>,
+) -> bool {
+    newer_binary_available_with_versions(
+        current_mtime,
+        current_canonical,
+        current_canonical.and_then(binary_semver_from_path),
+        candidates.into_iter().map(|(candidate, mtime)| {
+            let semver = binary_semver_from_path(&candidate);
+            (candidate, mtime, semver)
+        }),
+    )
+}
+
+fn newer_binary_available_with_versions(
+    current_mtime: Option<std::time::SystemTime>,
+    current_canonical: Option<&Path>,
+    current_semver: Option<(u64, u64, u64)>,
+    candidates: impl IntoIterator<
+        Item = (
+            PathBuf,
+            Option<std::time::SystemTime>,
+            Option<(u64, u64, u64)>,
+        ),
+    >,
 ) -> bool {
     let Some(current_time) = current_mtime else {
         crate::logging::warn(
@@ -473,23 +654,34 @@ fn newer_binary_available(
         return false;
     };
 
-    candidates.into_iter().any(|(candidate, candidate_mtime)| {
-        // Reloading into ourselves is never an "update".
-        if current_canonical == Some(candidate.as_path()) {
-            return false;
-        }
-
-        match candidate_mtime {
-            Some(candidate_time) => candidate_time > current_time,
-            None => {
-                crate::logging::warn(&format!(
-                    "server_has_newer_binary: candidate mtime unavailable for {}; suppressing auto-reload update signal",
-                    candidate.display()
-                ));
-                false
+    candidates
+        .into_iter()
+        .any(|(candidate, candidate_mtime, candidate_semver)| {
+            // Reloading into ourselves is never an "update".
+            if current_canonical == Some(candidate.as_path()) {
+                return false;
             }
-        }
-    })
+
+            match candidate_mtime {
+                Some(candidate_time)
+                    if is_epoch_normalized_mtime(current_time)
+                        || is_epoch_normalized_mtime(candidate_time) =>
+                {
+                    matches!(
+                        (current_semver, candidate_semver),
+                        (Some(cur_v), Some(cand_v)) if cand_v > cur_v
+                    )
+                }
+                Some(candidate_time) => candidate_time > current_time,
+                None => {
+                    crate::logging::warn(&format!(
+                        "server_has_newer_binary: candidate mtime unavailable for {}; suppressing auto-reload update signal",
+                        candidate.display()
+                    ));
+                    false
+                }
+            }
+        })
 }
 
 pub(crate) fn server_has_newer_binary() -> bool {
@@ -508,20 +700,10 @@ pub(crate) fn server_has_newer_binary() -> bool {
     //
     // `UPDATE_SEMVER` is the base Cargo version for every dev build, so it
     // cannot order two dev builds; binary mtime is the only robust, directional
-    // signal we have. `newer_binary_available` compares candidate mtimes against
-    // the running binary, excludes reloading into ourselves, and treats any
-    // uncertainty (unreadable mtime) as "no update".
-    //
-    // Strip the Linux " (deleted)" marker (see `strip_deleted_suffix`) so an
-    // in-place rebuild does not make the running binary's mtime unreadable and
-    // suppress a legitimate update signal.
-    //
-    // All paths are resolved through `build::resolve_binary_payload` so release
-    // installs (channel symlink -> wrapper script -> `.bin` payload) compare the
-    // payload that actually runs. Comparing the wrapper script against the
-    // running payload compared two different files with unrelated mtimes, which
-    // could report a phantom update forever and wedge clients into an infinite
-    // reload loop right after `/update`.
+    // signal we have. When either binary carries an epoch-normalized package
+    // store mtime (such as `/nix/store`'s `1970-01-01 00:00:01`), fall back to
+    // strict semver ordering so Nix upgrades are still recognized without
+    // reintroducing the mismatch loop.
     let current_exe = running_server_binary();
     let current_canonical = current_exe
         .as_ref()
@@ -530,25 +712,27 @@ pub(crate) fn server_has_newer_binary() -> bool {
         .as_ref()
         .and_then(|p| std::fs::metadata(p).ok())
         .and_then(|m| m.modified().ok());
+    let current_semver = current_running_semver(current_canonical.as_deref());
 
-    let mut candidates = HashSet::new();
+    let mut candidates: Vec<(PathBuf, Option<std::time::SystemTime>, Option<(u64, u64, u64)>)> =
+        Vec::new();
+    let mut seen = HashSet::new();
     for is_selfdev_session in [false, true] {
-        if let Some((candidate, _label)) = server_update_candidate(is_selfdev_session) {
-            candidates.insert(build::resolve_binary_payload(&candidate));
+        if let Some((candidate, label)) = server_update_candidate(is_selfdev_session) {
+            let canonical = build::resolve_binary_payload(&candidate);
+            if seen.insert(canonical.clone()) {
+                let mtime = binary_mtime(canonical.as_path());
+                let semver = candidate_semver(candidate.as_path(), canonical.as_path(), label);
+                candidates.push((canonical, mtime, semver));
+            }
         }
     }
 
-    let candidates_with_mtimes = candidates.into_iter().map(|candidate| {
-        let candidate_mtime = std::fs::metadata(&candidate)
-            .ok()
-            .and_then(|m| m.modified().ok());
-        (candidate, candidate_mtime)
-    });
-
-    newer_binary_available(
+    newer_binary_available_with_versions(
         current_mtime,
         current_canonical.as_deref(),
-        candidates_with_mtimes,
+        current_semver,
+        candidates,
     )
 }
 
@@ -684,6 +868,45 @@ mod newer_binary_tests {
             candidates,
         ));
     }
+
+    #[test]
+    fn epoch_normalized_nix_candidate_reports_update_when_semver_is_newer() {
+        let candidates = vec![(
+            PathBuf::from("/nix/store/hr2vgmmz5xpnznvk36ll8p7cm6paj1l9-jcode-1.10.1/bin/jcode"),
+            Some(t(1)),
+        )];
+        assert!(newer_binary_available(
+            Some(t(1_700_000_000)),
+            Some(std::path::Path::new("/x/builds/versions/1.0.3/jcode")),
+            candidates,
+        ));
+    }
+
+    #[test]
+    fn epoch_normalized_nix_to_nix_upgrade_and_same_version_behavior() {
+        let nix_old =
+            PathBuf::from("/nix/store/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa-jcode-1.10.1/bin/jcode");
+        let nix_same_rebuild =
+            PathBuf::from("/nix/store/bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb-jcode-1.10.1/bin/jcode");
+        let nix_new =
+            PathBuf::from("/nix/store/cccccccccccccccccccccccccccccccc-jcode-1.11.4/bin/jcode");
+
+        assert!(newer_binary_available(
+            Some(t(1)),
+            Some(nix_old.as_path()),
+            vec![(nix_new.clone(), Some(t(1)))],
+        ));
+        assert!(!newer_binary_available(
+            Some(t(1)),
+            Some(nix_old.as_path()),
+            vec![(nix_same_rebuild, Some(t(1)))],
+        ));
+        assert!(!newer_binary_available(
+            Some(t(1)),
+            Some(nix_new.as_path()),
+            vec![(nix_old, Some(t(1)))],
+        ));
+    }
 }
 
 #[cfg(test)]
@@ -802,6 +1025,76 @@ mod reload_target_tests {
             ReloadTargetDecision::DowngradeUnverifiable(_)
         ));
     }
+
+    #[test]
+    fn epoch_normalized_nix_upgrade_from_real_mtime_is_allowed() {
+        let decision = guarded_reload_target(
+            candidate("/x/shared-server/jcode"),
+            Path::new("/nix/store/hr2vgmmz5xpnznvk36ll8p7cm6paj1l9-jcode-1.10.1/bin/jcode"),
+            Some(Path::new("/x/builds/versions/1.0.3/jcode")),
+            Some(Path::new("/x/builds/versions/1.0.3/jcode")),
+            Some(t(1_700_000_000)),
+            Some(t(1)),
+        );
+        match decision {
+            ReloadTargetDecision::UseCandidate((path, _)) => {
+                assert_eq!(path, PathBuf::from("/x/shared-server/jcode"));
+            }
+            other => panic!("expected newer Nix binary to be used, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn epoch_normalized_nix_downgrade_is_still_blocked() {
+        let decision = guarded_reload_target(
+            candidate("/x/shared-server/jcode"),
+            Path::new("/nix/store/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa-jcode-1.0.3/bin/jcode"),
+            Some(Path::new("/x/builds/versions/1.10.1/jcode")),
+            Some(Path::new("/x/builds/versions/1.10.1/jcode")),
+            Some(t(1_700_000_000)),
+            Some(t(1)),
+        );
+        match decision {
+            ReloadTargetDecision::DowngradeBlockedUseCurrent((path, _)) => {
+                assert_eq!(path, PathBuf::from("/x/builds/versions/1.10.1/jcode"));
+            }
+            other => panic!("expected older Nix binary to be blocked, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn epoch_normalized_nix_to_nix_upgrade_and_downgrade() {
+        let upgrade = guarded_reload_target(
+            candidate("/x/shared-server/jcode"),
+            Path::new("/nix/store/cccccccccccccccccccccccccccccccc-jcode-bin-1.11.4/bin/jcode"),
+            Some(Path::new(
+                "/nix/store/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa-jcode-1.10.1/bin/jcode",
+            )),
+            Some(Path::new(
+                "/nix/store/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa-jcode-1.10.1/bin/jcode",
+            )),
+            Some(t(1)),
+            Some(t(1)),
+        );
+        assert!(matches!(upgrade, ReloadTargetDecision::UseCandidate(_)));
+
+        let downgrade = guarded_reload_target(
+            candidate("/x/shared-server/jcode"),
+            Path::new("/nix/store/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa-jcode-1.10.1/bin/jcode"),
+            Some(Path::new(
+                "/nix/store/cccccccccccccccccccccccccccccccc-jcode-1.11.4/bin/jcode",
+            )),
+            Some(Path::new(
+                "/nix/store/cccccccccccccccccccccccccccccccc-jcode-1.11.4/bin/jcode",
+            )),
+            Some(t(1)),
+            Some(t(1)),
+        );
+        assert!(matches!(
+            downgrade,
+            ReloadTargetDecision::DowngradeBlockedUseCurrent(_)
+        ));
+    }
 }
 
 #[cfg(test)]
@@ -894,6 +1187,27 @@ mod pick_newest_candidate_tests {
     #[test]
     fn empty_is_none() {
         assert!(pick_newest_candidate(std::iter::empty()).is_none());
+    }
+
+    #[test]
+    fn epoch_normalized_newer_nix_candidate_beats_older_real_mtime() {
+        let chosen = pick_newest_candidate([
+            entry(
+                "/x/builds/versions/1.0.3/jcode",
+                "shared-server",
+                Some(t(1_700_000_000)),
+            ),
+            entry(
+                "/nix/store/hr2vgmmz5xpnznvk36ll8p7cm6paj1l9-jcode-1.10.1/bin/jcode",
+                "stable",
+                Some(t(1)),
+            ),
+        ])
+        .expect("a candidate");
+        assert_eq!(
+            chosen.0,
+            PathBuf::from("/nix/store/hr2vgmmz5xpnznvk36ll8p7cm6paj1l9-jcode-1.10.1/bin/jcode")
+        );
     }
 }
 
